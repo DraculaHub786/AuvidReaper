@@ -919,6 +919,7 @@ def build_youtube_profile_sequence(for_info=False):
 
     if should_use_youtube_cookies():
         profiles.extend([
+            {'name': 'cookie-auto', 'use_cookies': True, 'clients': None, 'default_clients': True},
             {'name': 'cookie-fast', 'use_cookies': True, 'clients': ['tv', 'android']},
             {'name': 'cookie-web',  'use_cookies': True, 'clients': ['web', 'web_embedded']},
         ])
@@ -981,8 +982,9 @@ def run_ytdlp_with_fallback(url, base_opts, download=False, proxy_override=None,
             normalized = normalize_ydl_error_message(last_error)
 
             if profile.get('use_cookies'):
-                cookies_failed = True
-                mark_youtube_cookies_unhealthy(last_error)
+                if any(t in normalized for t in ('cookies are no longer valid', 'rotated')):
+                    cookies_failed = True
+                    mark_youtube_cookies_unhealthy(last_error)
                 continue
 
             # If the video is truly private or removed, stop
