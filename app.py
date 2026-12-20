@@ -480,8 +480,10 @@ def is_youtube_auth_error(err, url=''):
 def is_retryable_ydl_error(err):
     msg = normalize_ydl_error_message(err)
     return any(token in msg for token in (
+        'http error 403',
         'http error 429',
         'too many requests',
+        'forbidden',
         'failed to extract any player response',
         'requested format is not available',
         'unable to extract uploader id',
@@ -592,6 +594,19 @@ def is_direct_media_url(url):
         return False
 
 
+def has_downloadable_media_formats(info):
+    """Return True when info contains at least one audio/video stream (not storyboards)."""
+    try:
+        for fmt in (info or {}).get('formats') or []:
+            vcodec = fmt.get('vcodec')
+            acodec = fmt.get('acodec')
+            if (vcodec and vcodec != 'none') or (acodec and acodec != 'none'):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def inspect_direct_media_link(url, proxy=None):
     """Inspect if a URL directly serves video or audio stream via HTTP HEAD/GET."""
     try:
@@ -637,7 +652,30 @@ def inspect_direct_media_link(url, proxy=None):
     return None
 
 
-def download_direct_stream(url, out_path, task_id=None, proxy=None, fmt_type='video'):
+
+# ── Fast audio extraction helpers ──────────────────────────────────────────
+# Re-encoding to MP3 is the dominant cost of audio jobs (pure CPU, ~linear in
+# duration). Two mitigations:
+#   1) quality == 'm4a'  -> "instant" mode: stream-copy the original audio
+#      (AAC/M4A/Opus) with zero re-encode. Takes well under a second.
+#   2) MP3 mode uses LAME's fastest algorithm (-compression_level 9) and, at
+#      high bitrates where joint-stereo gives no audible benefit, disables
+#      joint stereo. ~2x faster than the old defaults with the same bitrate.
+INSTANT_AUDIO_MODES = ('m4a', 'copy', 'original')
+
+def is_instant_audio(quality):
+    return str(quality).lower() in INSTANT_AUDIO_MODES
+
+def fast_mp3_args(bitrate_kbps):
+    args = ['-compression_level', '9']
+    try:
+        if int(bitrate_kbps) >= 192:
+            args += ['-joint_stereo', '0']
+    except (TypeError, ValueError):
+        pass
+    return args
+
+def download_direct_stream(url, out_path, task_id=None, proxy=None, fmt_type='video', quality=None):
     """Download a direct media URL in streaming chunks and convert format if requested."""
     proxies = {'http': proxy, 'https': proxy} if proxy else None
     headers = {
@@ -669,15 +707,29 @@ def download_direct_stream(url, out_path, task_id=None, proxy=None, fmt_type='vi
                 if task_id in tasks:
                     tasks[task_id]['status'] = 'merging'
                     tasks[task_id]['progress'] = 99
-            mp3_path = os.path.splitext(out_path)[0] + '.mp3'
-            cmd = [ffmpeg_bin, '-y', '-i', out_path, '-vn', '-ab', '192k', mp3_path]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if res.returncode == 0 and os.path.exists(mp3_path):
+
+            def _finish(path):
                 try:
                     os.remove(out_path)
                 except Exception:
                     pass
-                return mp3_path
+                return path
+
+            # Instant mode: copy the audio track as-is (no re-encode)
+            if is_instant_audio(quality):
+                m4a_path = os.path.splitext(out_path)[0] + '.m4a'
+                res = subprocess.run(
+                    [ffmpeg_bin, '-y', '-i', out_path, '-vn', '-c:a', 'copy', '-movflags', '+faststart', m4a_path],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if res.returncode == 0 and os.path.exists(m4a_path) and os.path.getsize(m4a_path) > 0:
+                    return _finish(m4a_path)
+                # Source audio is not AAC-compatible -> fall through to MP3
+
+            mp3_path = os.path.splitext(out_path)[0] + '.mp3'
+            cmd = [ffmpeg_bin, '-y', '-i', out_path, '-vn', '-b:a', '192k'] + fast_mp3_args(192) + [mp3_path]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if res.returncode == 0 and os.path.exists(mp3_path):
+                return _finish(mp3_path)
     return out_path
 
 
@@ -713,7 +765,7 @@ def mark_youtube_cookies_unhealthy(reason):
             print(f"[INIT] ⚠ Disabling YouTube cookies for this process: {reason[:160]}")
 
 
-def apply_platform_extractor_profile(opts, url, prefer_cookies=True, client_override=None):
+def apply_platform_extractor_profile(opts, url, prefer_cookies=True, client_override=None, use_default_clients=False):
     """Apply extractor/cookie settings by platform."""
     host = get_host(url)
     is_yt = host in ('youtube.com', 'm.youtube.com', 'youtu.be')
@@ -724,14 +776,19 @@ def apply_platform_extractor_profile(opts, url, prefer_cookies=True, client_over
     if not is_yt:
         return opts
 
-    if client_override:
-        clients = [client for client in client_override if client]
-    elif prefer_cookies and should_use_youtube_cookies():
-        clients = YOUTUBE_CLIENTS_WITH_COOKIES
+    if use_default_clients:
+        # Let yt-dlp negotiate its own player client mix. Forcing a specific
+        # client list can yield storyboard-only formats on current YouTube.
+        opts.pop('extractor_args', None)
     else:
-        clients = YOUTUBE_CLIENTS_WITHOUT_COOKIES
+        if client_override:
+            clients = [client for client in client_override if client]
+        elif prefer_cookies and should_use_youtube_cookies():
+            clients = YOUTUBE_CLIENTS_WITH_COOKIES
+        else:
+            clients = YOUTUBE_CLIENTS_WITHOUT_COOKIES
 
-    opts['extractor_args'] = youtube_extractor_args(clients)
+        opts['extractor_args'] = youtube_extractor_args(clients)
 
     if prefer_cookies and should_use_youtube_cookies():
         opts['cookiefile'] = COOKIES_FILE
@@ -816,7 +873,9 @@ def build_base_ydl_info_opts(proxy_override=None):
         'socket_timeout': 6,
         'source_address': '0.0.0.0',
         'age_limit': None,
-        'format': 'best',
+        # Do not force 'best' here: YouTube often returns separate video/audio
+        # streams, and a bare 'best' selector then fails extraction.
+        'format': 'bestvideo*+bestaudio/best',
         'retries': 1,
         'extractor_retries': 1,
         'user_agent': get_rotated_user_agent(),
@@ -854,8 +913,7 @@ def pick_format_string(fmt_type, quality):
 def build_youtube_profile_sequence(for_info=False):
     """
     Build a high-speed YouTube fallback ladder.
-    Primary tier uses ['android', 'ios'] which resolves in ~1.8s (vs 8.5s for 6 clients)
-    and completely avoids datacenter bot blocks.
+    Start with yt-dlp's own client negotiation, then fall back to explicit clients.
     """
     profiles = []
 
@@ -864,6 +922,10 @@ def build_youtube_profile_sequence(for_info=False):
             {'name': 'cookie-fast', 'use_cookies': True, 'clients': ['tv', 'android']},
             {'name': 'cookie-web',  'use_cookies': True, 'clients': ['web', 'web_embedded']},
         ])
+
+    # yt-dlp's negotiated default clients currently return full streams where
+    # every forced client returns storyboard-only formats.
+    profiles.append({'name': 'auto', 'use_cookies': False, 'clients': None, 'default_clients': True})
 
     if for_info:
         profiles.extend([
@@ -902,6 +964,7 @@ def run_ytdlp_with_fallback(url, base_opts, download=False, proxy_override=None,
             url,
             prefer_cookies=profile.get('use_cookies', False),
             client_override=profile.get('clients'),
+            use_default_clients=profile.get('default_clients', False),
         )
         opts = apply_ytdlp_transport_profile(opts)
         opts = apply_network_proxy_profile(opts, proxy_override=proxy_override)
@@ -909,6 +972,8 @@ def run_ytdlp_with_fallback(url, base_opts, download=False, proxy_override=None,
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=download)
+                if is_youtube_url(url) and not has_downloadable_media_formats(info):
+                    raise Exception('No playable video or audio formats returned by YouTube client.')
                 prepared = ydl.prepare_filename(info) if download else None
             return info, prepared, profile['name']
         except Exception as exc:
@@ -923,6 +988,44 @@ def run_ytdlp_with_fallback(url, base_opts, download=False, proxy_override=None,
             # If the video is truly private or removed, stop
             if any(token in normalized for token in ('private video', 'members-only', 'video unavailable', 'this video has been removed')):
                 raise
+
+            # A profile that succeeded extraction but returned only storyboards
+            # (or expired/broken stream URLs) must not be treated as success.
+            if 'no playable video or audio formats' in normalized:
+                if index < len(profiles) - 1:
+                    continue
+                raise
+
+            # Transient HTTP errors (403/429) can succeed on a re-extraction with
+            # a fresh stream URL, so retry the same profile once before moving on.
+            transient = any(token in normalized for token in (
+                'http error 403', 'http error 429', 'forbidden',
+                'too many requests', 'timed out', 'connection reset',
+                'temporary failure in name resolution',
+            ))
+            if transient and not profile.get('_retried'):
+                profile['_retried'] = True
+                time.sleep(0.75)
+                try:
+                    opts_retry = dict(base_opts)
+                    opts_retry = apply_platform_extractor_profile(
+                        opts_retry,
+                        url,
+                        prefer_cookies=profile.get('use_cookies', False),
+                        client_override=profile.get('clients'),
+                        use_default_clients=profile.get('default_clients', False),
+                    )
+                    opts_retry = apply_ytdlp_transport_profile(opts_retry)
+                    opts_retry = apply_network_proxy_profile(opts_retry, proxy_override=proxy_override)
+                    with yt_dlp.YoutubeDL(opts_retry) as ydl_retry:
+                        info_retry = ydl_retry.extract_info(url, download=download)
+                        if is_youtube_url(url) and not has_downloadable_media_formats(info_retry):
+                            raise Exception('No playable video or audio formats returned by YouTube client.')
+                        prepared_retry = ydl_retry.prepare_filename(info_retry) if download else None
+                    return info_retry, prepared_retry, profile['name']
+                except Exception as retry_exc:
+                    last_error = str(retry_exc)
+                    normalized = normalize_ydl_error_message(last_error)
 
             # On cloud hosts, if a client fails or hits 429/bot-check, NEVER abort early!
             # Continue automatically through fallback clients
@@ -1154,7 +1257,7 @@ def dl_worker(task_id, url, fmt_type, quality, user_proxy=None, want_thumb=False
             parsed = urlparse(url)
             ext = os.path.splitext(parsed.path)[1].lower() or ('.mp3' if fmt_type == 'audio' else '.mp4')
             dest = os.path.join(tempfile.gettempdir(), f"dl_{timestamp}{ext}")
-            final_file = download_direct_stream(url, dest, task_id=task_id, proxy=user_proxy, fmt_type=fmt_type)
+            final_file = download_direct_stream(url, dest, task_id=task_id, proxy=user_proxy, fmt_type=fmt_type, quality=quality)
             actual_ext = os.path.splitext(final_file)[1].lower()
             file_title = safe_name(os.path.splitext(os.path.basename(parsed.path))[0]) + actual_ext
 
@@ -1210,8 +1313,10 @@ def dl_worker(task_id, url, fmt_type, quality, user_proxy=None, want_thumb=False
         'extractor_retries': 2,
         'progress_hooks': [progress_hook],
         'postprocessor_args': {
-            'FFmpegMerger': ['-threads', '0', '-c:v', 'copy', '-c:a', 'copy'],
-            'FFmpegExtractAudio': ['-threads', '0', '-preset', 'ultrafast'],
+            # NOTE: yt-dlp looks these up as key.lower() of the short PP name, so keys MUST be lowercase
+            # ('merger', 'extractaudio'). The old keys 'FFmpegMerger'/'FFmpegExtractAudio' never matched,
+            # so those ffmpeg args were silently ignored.
+            'merger': ['-threads', '0', '-c:v', 'copy', '-c:a', 'copy'],
         }
     }
 
@@ -1228,12 +1333,20 @@ def dl_worker(task_id, url, fmt_type, quality, user_proxy=None, want_thumb=False
             ydl_opts['writesubtitles'] = True
             ydl_opts['subtitleslangs'] = ['en.*', 'en']
     else:
-        audio_quality = str(quality) if str(quality) in ('320', '256', '192', '128') else '320'
-        ydl_opts['postprocessors'] = [{
-            'key': 'FFmpegExtractAudio',
-            'preferredcodec': 'mp3',
-            'preferredquality': audio_quality,
-        }]
+        if is_instant_audio(quality):
+            # Zero re-encode: keep the original audio stream (AAC->.m4a copy, Opus->.opus copy)
+            ydl_opts['postprocessors'] = [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'best',
+            }]
+        else:
+            audio_quality = str(quality) if str(quality) in ('320', '256', '192', '128') else '320'
+            ydl_opts['postprocessors'] = [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'mp3',
+                'preferredquality': audio_quality,
+            }]
+            ydl_opts['postprocessor_args']['extractaudio'] = fast_mp3_args(audio_quality)
         if want_thumb:
             ydl_opts['writethumbnail'] = True
             try:
@@ -1255,8 +1368,8 @@ def dl_worker(task_id, url, fmt_type, quality, user_proxy=None, want_thumb=False
                 try:
                     ext = '.mp3' if fmt_type == 'audio' else '.mp4'
                     dest = os.path.join(tempfile.gettempdir(), f"dl_{timestamp}{ext}")
-                    final_file = download_direct_stream(url, dest, task_id=task_id, proxy=user_proxy, fmt_type=fmt_type)
-                    file_title = safe_name(os.path.basename(urlparse(url).path)) + ext
+                    final_file = download_direct_stream(url, dest, task_id=task_id, proxy=user_proxy, fmt_type=fmt_type, quality=quality)
+                    file_title = safe_name(os.path.basename(urlparse(url).path)) + os.path.splitext(final_file)[1].lower()
                     with tasks_lock:
                         if task_id in tasks:
                             tasks[task_id]['status'] = 'completed'
@@ -1393,7 +1506,7 @@ def serve_file(task_id):
     filename = t['filepath']
     safe_title = t['filename']
     actual_ext = os.path.splitext(filename)[1].lower()
-    mimetype = {'.mp4':'video/mp4', '.webm':'video/webm', '.m4a':'audio/mp4', '.mp3':'audio/mpeg'}.get(actual_ext, 'application/octet-stream')
+    mimetype = {'.mp4':'video/mp4', '.webm':'video/webm', '.m4a':'audio/mp4', '.mp3':'audio/mpeg', '.opus':'audio/ogg', '.ogg':'audio/ogg'}.get(actual_ext, 'application/octet-stream')
 
     file_size = os.path.getsize(filename)
 
